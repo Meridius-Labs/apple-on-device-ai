@@ -191,6 +191,12 @@ private struct ConversationContext {
     let currentPrompt: String
     let transcriptEntries: [Transcript.Entry]
     let options: GenerationOptions
+    // Previously, system content was simply dropped by
+    // convertMessagesToTranscript for every caller except handleToolsMode
+    // (which re-extracted it independently, straight from the raw JSON).
+    // Computed once here so the three non-tools handlers below can prepend
+    // it too, instead of silently ignoring role:"system" messages.
+    let instructionsEntry: Transcript.Entry?
 }
 
 private enum ConversationError: Error {
@@ -266,6 +272,26 @@ private func prepareConversationContext(
     // Build transcript entries from the remaining messages
     let transcriptEntries = convertMessagesToTranscript(messages)
 
+    // Extract any system message so callers that don't use tools can
+    // still apply it as real Transcript.Instructions (previously only
+    // handleToolsMode did this, and only when tools were also present).
+    var systemContent = ""
+    for message in messages {
+        if message.role.lowercased() == "system", let content = message.content {
+            systemContent = content
+            break
+        }
+    }
+    let instructionsEntry: Transcript.Entry? =
+        systemContent.isEmpty
+        ? nil
+        : .instructions(
+            Transcript.Instructions(
+                segments: [Transcript.Segment.text(Transcript.TextSegment(content: systemContent))],
+                toolDefinitions: []
+            )
+        )
+
     // Create generation options
     var options = GenerationOptions()
     if temperature > 0 {
@@ -280,8 +306,17 @@ private func prepareConversationContext(
     return ConversationContext(
         currentPrompt: currentPrompt,
         transcriptEntries: transcriptEntries,
-        options: options
+        options: options,
+        instructionsEntry: instructionsEntry
     )
+}
+
+/** Shared by the three non-tools handlers below so a system message
+ *  (see ConversationContext.instructionsEntry) actually reaches the model
+ *  instead of being silently dropped. */
+private func entriesWithInstructions(_ context: ConversationContext) -> [Transcript.Entry] {
+    guard let instructionsEntry = context.instructionsEntry else { return context.transcriptEntries }
+    return [instructionsEntry] + context.transcriptEntries
 }
 
 private struct ChatMessage: Codable {
@@ -1193,7 +1228,7 @@ public func appleAIGenerateUnified(
 
 @available(macOS 26.0, *)
 private func handleBasicMode(context: ConversationContext) async throws -> String {
-    let transcript = Transcript(entries: context.transcriptEntries)
+    let transcript = Transcript(entries: entriesWithInstructions(context))
     debugPrintTranscript(transcript, prompt: context.currentPrompt)
     let model = SystemLanguageModel(guardrails: Guardrails.developerProvided)
     let session = LanguageModelSession(
@@ -1211,7 +1246,7 @@ private func handleBasicModeStream(
     context: ConversationContext,
     onChunk: @convention(c) (UnsafePointer<CChar>?) -> Void
 ) async throws {
-    let transcript = Transcript(entries: context.transcriptEntries)
+    let transcript = Transcript(entries: entriesWithInstructions(context))
     debugPrintTranscript(transcript, prompt: context.currentPrompt)
     let model = SystemLanguageModel(guardrails: Guardrails.developerProvided)
     let session = LanguageModelSession(
@@ -1249,7 +1284,7 @@ private func handleStructuredMode(
     let generationSchema = try GenerationSchema(root: rootSchema, dependencies: deps)
 
     // Create session without tools (structured generation doesn't use tools constructor)
-    let transcript = Transcript(entries: context.transcriptEntries)
+    let transcript = Transcript(entries: entriesWithInstructions(context))
     debugPrintTranscript(transcript, prompt: context.currentPrompt)
     let model = SystemLanguageModel(guardrails: Guardrails.developerProvided)
     let session = LanguageModelSession(
